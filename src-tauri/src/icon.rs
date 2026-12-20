@@ -2,7 +2,6 @@ use std::path::Path;
 
 #[cfg(target_os = "windows")]
 mod win_icon {
-    use std::cell::Cell;
     use std::collections::{HashMap, VecDeque};
     use std::io::Cursor;
     use std::path::Path;
@@ -16,14 +15,15 @@ mod win_icon {
     };
     use parking_lot::Mutex;
     use windows::{
-        core::{HSTRING, PCWSTR},
+        core::{ComInterface, HSTRING, PCWSTR},
         Win32::Foundation::SIZE,
         Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP},
-        Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
         Win32::UI::Shell::{
-            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+            IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
         },
     };
+
+    use crate::utils::{apps_folder_app_id, create_apps_folder_item, ensure_com_ready};
 
     /// 默认图标边长（像素）。资源管理器网格项图标 CSS 尺寸 48px，2 倍屏需要 96px，128 留余量。
     pub const DEFAULT_ICON_SIZE: u32 = 128;
@@ -76,8 +76,12 @@ mod win_icon {
         })
     });
 
-    /// 计算图标缓存键：目录共用一个图标；扩展名类图标按扩展名共用；带内嵌图标的类型按完整路径区分。
+    /// 计算图标缓存键：目录共用一个图标；扩展名类图标按扩展名共用；带内嵌图标的类型按完整路径区分；
+    /// AppsFolder 中的 UWP/打包应用按 AUMID 单独缓存。
     pub(super) fn cache_key(path: &Path, size: u32) -> String {
+        if let Some(app_id) = path.to_str().and_then(apps_folder_app_id) {
+            return format!("app:{size}:{}", app_id.to_lowercase());
+        }
         if path.is_dir() {
             return format!("dir:{size}");
         }
@@ -100,25 +104,6 @@ mod win_icon {
         shared.then_some(key)
     }
 
-    thread_local! {
-        /// 每个线程只初始化一次 COM。
-        /// 不再调用 CoUninitialize：原先每取一个图标就 CoInitializeEx + CoUninitialize，
-        /// 既慢（每次重建套间），又会在已被其它组件按其它模式初始化的线程上误减引用计数。
-        static COM_READY: Cell<bool> = const { Cell::new(false) };
-    }
-
-    fn ensure_com_ready() {
-        COM_READY.with(|ready| {
-            if !ready.get() {
-                // 线程已按其它模式初始化（返回 RPC_E_CHANGED_MODE）也无妨，Shell API 在 STA/MTA 下都可用
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                }
-                ready.set(true);
-            }
-        });
-    }
-
     /// 取指定边长的图标（data:image/png;base64），命中缓存时不做任何 Shell 调用。
     pub fn get_file_icon(path: &Path, size: u32) -> Result<String, String> {
         let size = size.clamp(ICON_SIZE_MIN, ICON_SIZE_MAX);
@@ -138,14 +123,23 @@ mod win_icon {
     fn extract_icon(path_str: &str, size: u32) -> Result<String, String> {
         ensure_com_ready();
 
-        // SHCreateItemFromParsingName 只认反斜杠，混用 '/' 会直接返回 E_INVALIDARG(0x80070057)
-        let shell_path = path_str.replace('/', "\\");
-        let h_path = HSTRING::from(shell_path.as_str());
+        let shell_item_image_factory: IShellItemImageFactory =
+            if let Some(app_id) = apps_folder_app_id(path_str) {
+                let shell_item: IShellItem = create_apps_folder_item(app_id)
+                    .map_err(|e| format!("Failed to create shell item: {}", e))?;
+                shell_item
+                    .cast()
+                    .map_err(|e| format!("Failed to get image factory: {}", e))?
+            } else {
+                // SHCreateItemFromParsingName 只认反斜杠，混用 '/' 会直接返回 E_INVALIDARG(0x80070057)
+                let shell_path = path_str.replace('/', "\\");
+                let h_path = HSTRING::from(shell_path.as_str());
 
-        let shell_item_image_factory: IShellItemImageFactory = unsafe {
-            SHCreateItemFromParsingName(PCWSTR(h_path.as_ptr()), None)
-                .map_err(|e| format!("Failed to create shell item: {}", e))?
-        };
+                unsafe {
+                    SHCreateItemFromParsingName(PCWSTR(h_path.as_ptr()), None)
+                        .map_err(|e| format!("Failed to create shell item: {}", e))?
+                }
+            };
 
         let image_buffer = get_image_buffer(&shell_item_image_factory, size as i32)?;
 
@@ -378,6 +372,28 @@ mod tests {
             assert_ne!(
                 cache_key(Path::new("C:\\Windows"), 32),
                 cache_key(Path::new("C:\\Windows\\hosts"), 32)
+            );
+        }
+
+        #[test]
+        fn test_cache_key_separates_apps_folder_apps() {
+            let calc = cache_key(
+                Path::new("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+                32,
+            );
+            let photos = cache_key(
+                Path::new("shell:AppsFolder\\Microsoft.Windows.Photos_8wekyb3d8bbwe!App"),
+                32,
+            );
+            assert!(calc.starts_with("app:32:"), "AppsFolder 应用应按 AUMID 缓存: {calc}");
+            assert_ne!(calc, photos, "不同 UWP 应用不能共用图标缓存键");
+            assert_ne!(
+                calc,
+                cache_key(
+                    Path::new("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+                    64
+                ),
+                "不同尺寸必须分开缓存"
             );
         }
 

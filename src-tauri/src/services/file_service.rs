@@ -6,7 +6,11 @@ use crate::db::get_db_connection;
 use crate::error::AppError;
 use crate::icon::{get_file_icon, shared_cache_key, DEFAULT_ICON_SIZE};
 use crate::models::{FileIcons, FileInfo};
-use crate::utils::{resolve_shortcut, to_abs_path};
+use crate::utils::{apps_folder_app_id, resolve_shortcut, to_abs_path};
+#[cfg(target_os = "windows")]
+use crate::utils::{
+    apps_folder_item_exists, apps_folder_path, create_apps_folder_item, ensure_com_ready,
+};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
@@ -192,19 +196,187 @@ pub fn list_directory(app: &tauri::AppHandle, path: String) -> Result<Vec<FileIn
 }
 
 pub fn scan_start_menu_programs(_app: &tauri::AppHandle) -> Result<Vec<FileInfo>, AppError> {
+    collect_start_menu_programs()
+}
+
+fn collect_start_menu_programs() -> Result<Vec<FileInfo>, AppError> {
     let mut results = Vec::new();
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     #[cfg(target_os = "windows")]
     {
-        let start_menu_path = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs";
-        let p = Path::new(start_menu_path);
-        if p.exists() {
-            scan_dir_recursive(p, &mut results, &mut seen_paths)?;
+        // 开始菜单包含全用户与当前用户两处，只扫 ProgramData 会漏掉仅为当前用户安装的程序
+        let program_data =
+            std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        let mut start_menu_dirs = vec![Path::new(&program_data)
+            .join(r"Microsoft\Windows\Start Menu\Programs")];
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            start_menu_dirs.push(
+                Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            );
+        }
+
+        for start_menu_dir in start_menu_dirs {
+            if start_menu_dir.is_dir() {
+                if let Err(e) = scan_dir_recursive(&start_menu_dir, &mut results, &mut seen_paths) {
+                    println!(
+                        "Failed to scan start menu dir {}: {}",
+                        start_menu_dir.display(),
+                        e
+                    );
+                }
+            }
+        }
+
+        // UWP/打包应用没有开始菜单 .lnk，需从 AppsFolder 单独枚举
+        if let Err(e) = scan_uwp_apps(&mut results, &mut seen_paths) {
+            println!("Failed to enumerate UWP apps: {}", e);
         }
     }
 
     Ok(results)
+}
+
+/// 判断 AppsFolder 的解析名是否是 UWP/MSIX 打包应用的 AUMID。
+/// 形如 `<包族名>_<13位发布者哈希>!<应用ID>`，例如 `Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`。
+fn is_package_aumid(app_id: &str) -> bool {
+    let Some((family, app)) = app_id.split_once('!') else {
+        return false;
+    };
+    if app.is_empty() {
+        return false;
+    }
+    let Some((_, hash)) = family.rsplit_once('_') else {
+        return false;
+    };
+    hash.len() == 13 && hash.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_uninstall_entry(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    lower.contains("uninstall") || lower.contains("卸载")
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn shell_display_name(
+    item: &windows::Win32::UI::Shell::IShellItem,
+    sigdn: windows::Win32::UI::Shell::SIGDN,
+) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+
+    let ptr = item.GetDisplayName(sigdn).ok()?;
+    if ptr.is_null() {
+        return None;
+    }
+    let name = ptr.to_string().ok();
+    CoTaskMemFree(Some(ptr.0 as *const _));
+    name
+}
+
+#[cfg(target_os = "windows")]
+fn file_info_from_apps_folder_item(
+    item: &windows::Win32::UI::Shell::IShellItem,
+    app_id: &str,
+) -> FileInfo {
+    use windows::Win32::UI::Shell::{SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING};
+
+    let display_name = unsafe { shell_display_name(item, SIGDN_NORMALDISPLAY) }
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| app_id.to_string());
+    let resolved_id = unsafe { shell_display_name(item, SIGDN_PARENTRELATIVEPARSING) }
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| app_id.to_string());
+    let path = apps_folder_path(&resolved_id);
+    let icon = get_file_icon(Path::new(&path), DEFAULT_ICON_SIZE)
+        .unwrap_or_else(|_| "📦".to_string());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+
+    FileInfo {
+        id: generate_id(),
+        name: display_name.clone(),
+        display_name,
+        path,
+        size: 0,
+        r#type: "exe".to_string(),
+        icon,
+        content: None,
+        args: None,
+        category: None,
+        open_count: None,
+        last_opened: None,
+        created_at: Some(now_ms),
+        modified_at: Some(now_ms),
+        notes: None,
+        is_pinned: Some(false),
+        dir_size_calculated: Some(true),
+        is_reparse_point: Some(false),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn scan_uwp_apps(
+    results: &mut Vec<FileInfo>,
+    seen_paths: &mut std::collections::HashSet<String>,
+) -> Result<(), AppError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem,
+        SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    };
+
+    ensure_com_ready();
+
+    unsafe {
+        let apps_folder: IShellItem =
+            SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, 0, PCWSTR::null())
+                .map_err(|e| AppError::Platform(format!("无法打开开始菜单应用列表: {}", e)))?;
+        let enumerator: IEnumShellItems = apps_folder
+            .BindToHandler(None, &BHID_EnumItems)
+            .map_err(|e| AppError::Platform(format!("无法枚举开始菜单应用: {}", e)))?;
+
+        loop {
+            let mut items: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if enumerator.Next(&mut items, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = items[0].take() else {
+                break;
+            };
+
+            let Some(app_id) = shell_display_name(&item, SIGDN_PARENTRELATIVEPARSING) else {
+                continue;
+            };
+            // 只补充 UWP/打包应用：传统 Win32 应用已由开始菜单 .lnk 扫描覆盖（可保留启动参数）
+            if !is_package_aumid(&app_id) {
+                continue;
+            }
+
+            let display_name = shell_display_name(&item, SIGDN_NORMALDISPLAY).unwrap_or_default();
+            if display_name.is_empty()
+                || is_uninstall_entry(&display_name)
+                || is_uninstall_entry(&app_id)
+            {
+                continue;
+            }
+
+            let path = apps_folder_path(&app_id);
+            let seen_key = format!("{}\u{0}", path);
+            if !seen_paths.insert(seen_key) {
+                continue;
+            }
+
+            let mut file_info = file_info_from_apps_folder_item(&item, &app_id);
+            file_info.category = Some("start_menu".to_string());
+            file_info.open_count = Some(0);
+            results.push(file_info);
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -435,6 +607,13 @@ pub fn load_files(app: &tauri::AppHandle) -> Result<Vec<FileInfo>, AppError> {
 pub fn check_paths_exist(paths: Vec<String>) -> Result<Vec<bool>, AppError> {
     let mut results = Vec::new();
     for path in paths {
+        if let Some(app_id) = apps_folder_app_id(&path) {
+            #[cfg(target_os = "windows")]
+            results.push(apps_folder_item_exists(app_id));
+            #[cfg(not(target_os = "windows"))]
+            results.push(false);
+            continue;
+        }
         let abs_path = to_abs_path(&path).unwrap_or(path.clone());
         results.push(Path::new(&abs_path).exists());
     }
@@ -467,6 +646,14 @@ pub fn get_file_icons(paths: Vec<String>, size: u32) -> Result<FileIcons, AppErr
 }
 
 pub fn get_file_info(path: String) -> Result<FileInfo, AppError> {
+    #[cfg(target_os = "windows")]
+    if let Some(app_id) = apps_folder_app_id(&path) {
+        ensure_com_ready();
+        let item = create_apps_folder_item(app_id)
+            .map_err(|e| AppError::NotFound(format!("App not found: {} ({})", app_id, e)))?;
+        return Ok(file_info_from_apps_folder_item(&item, app_id));
+    }
+
     let abs_path = to_abs_path(&path)?;
     let original_p = Path::new(&abs_path);
     let original_name = original_p
@@ -641,6 +828,16 @@ pub fn open_path(path: String, args: Option<String>) -> Result<(), AppError> {
         return Err(AppError::Other("path is empty".into()));
     }
 
+    #[cfg(target_os = "windows")]
+    if let Some(app_id) = apps_folder_app_id(&path) {
+        // UWP/打包应用通过 AppsFolder 启动，不能当文件系统路径处理
+        Command::new("explorer.exe")
+            .arg(apps_folder_path(app_id))
+            .spawn()
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        return Ok(());
+    }
+
     let path = to_abs_path(&path)?;
     let p = Path::new(&path);
     if !p.exists() {
@@ -713,6 +910,16 @@ pub fn open_file_location(path: String) -> Result<(), AppError> {
     let path = path.trim().to_string();
     if path.is_empty() {
         return Err(AppError::Other("path is empty".into()));
+    }
+
+    #[cfg(target_os = "windows")]
+    if apps_folder_app_id(&path).is_some() {
+        // UWP/打包应用不在文件系统中，打开 AppsFolder 作为位置
+        Command::new("explorer.exe")
+            .arg("shell:AppsFolder")
+            .spawn()
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        return Ok(());
     }
 
     let path = to_abs_path(&path)?;
@@ -1289,6 +1496,36 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_check_paths_exist_handles_apps_folder_path() {
+        assert!(!check_paths_exist(vec![
+            "shell:AppsFolder\\NotExist_1234567890abc!App".to_string()
+        ])
+        .unwrap()[0]);
+    }
+
+    #[test]
+    fn test_is_package_aumid_matches_uwp_and_packaged_apps() {
+        assert!(is_package_aumid("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(is_package_aumid("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"));
+        assert!(is_package_aumid("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"));
+        assert!(!is_package_aumid("Chrome"));
+        assert!(!is_package_aumid("Microsoft.AutoGenerated.{5E8FC15D-96C5-8C7D-B1AF-2757B67E4C6D}"));
+        assert!(!is_package_aumid("Microsoft.WindowsCalculator_8wekyb3d8bbwe!"));
+        assert!(!is_package_aumid("Microsoft.WindowsCalculator_short!App"));
+        assert!(!is_package_aumid("Microsoft.WindowsCalculator_8wekyb3d8bbwe"));
+        assert!(!is_package_aumid("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe"));
+    }
+
+    #[test]
+    fn test_is_uninstall_entry_filters_uninstallers() {
+        assert!(is_uninstall_entry("Uninstall nvm"));
+        assert!(is_uninstall_entry("卸载微信输入法"));
+        assert!(!is_uninstall_entry("计算器"));
+        assert!(!is_uninstall_entry("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
     }
 
     #[test]

@@ -5,9 +5,67 @@ use std::path::{Path, PathBuf};
 use windows::{
     core::{HSTRING, PCWSTR, ComInterface},
     Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, IPersistFile, STGM},
-    Win32::UI::Shell::{IShellLinkW, ShellLink},
+    Win32::UI::Shell::{FOLDERID_AppsFolder, IShellItem, IShellLinkW, SHCreateItemInKnownFolder, ShellLink},
     Win32::Foundation::MAX_PATH,
 };
+
+/// 开始菜单 AppsFolder 中 UWP/打包应用的路径前缀。
+/// 这类应用没有文件系统路径，启动、取图标和存在性检查都要走 Shell AppsFolder。
+pub const APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
+
+/// 若 `path` 是 `shell:AppsFolder\<AUMID>` 形式，返回其中的 AUMID。
+pub fn apps_folder_app_id(path: &str) -> Option<&str> {
+    let path = path.trim();
+    let prefix = APPS_FOLDER_PREFIX;
+    if path.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        let app_id = &path[prefix.len()..];
+        if !app_id.is_empty() {
+            return Some(app_id);
+        }
+    }
+    None
+}
+
+/// 拼接 AppsFolder 路径。
+pub fn apps_folder_path(app_id: &str) -> String {
+    format!("{}{}", APPS_FOLDER_PREFIX, app_id)
+}
+
+/// 每个线程只初始化一次 COM（STA）。不调用 CoUninitialize：Shell 图标/AppsFolder
+/// 等调用可能在同一线程反复发生，保持套间存活更稳妥。
+#[cfg(target_os = "windows")]
+pub fn ensure_com_ready() {
+    use std::cell::Cell;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    thread_local! {
+        static COM_READY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    COM_READY.with(|ready| {
+        if !ready.get() {
+            // 线程已按其它模式初始化（返回 RPC_E_CHANGED_MODE）也无妨，Shell API 在 STA/MTA 下都可用
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            ready.set(true);
+        }
+    });
+}
+
+/// 创建 AppsFolder 下指定 AUMID 的 Shell 项。调用前需确保当前线程已初始化 COM。
+#[cfg(target_os = "windows")]
+pub fn create_apps_folder_item(app_id: &str) -> windows::core::Result<IShellItem> {
+    let h_app = HSTRING::from(app_id);
+    unsafe { SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, 0, PCWSTR(h_app.as_ptr())) }
+}
+
+/// 判断 AppsFolder 中是否仍存在该 AUMID 对应的应用。
+#[cfg(target_os = "windows")]
+pub fn apps_folder_item_exists(app_id: &str) -> bool {
+    ensure_com_ready();
+    create_apps_folder_item(app_id).is_ok()
+}
 
 /// 解析 .lnk，返回 (目标路径, 命令行参数)。
 ///
@@ -114,6 +172,21 @@ mod tests {
     fn test_to_abs_path_empty() {
         let result = to_abs_path("");
         assert!(result.is_ok(), "to_abs_path('') should not error: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_apps_folder_app_id_parses_prefix_case_insensitively() {
+        assert_eq!(
+            apps_folder_app_id("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+        );
+        assert_eq!(
+            apps_folder_app_id("  SHELL:APPSFOLDER\\Foo_1234567890abc!Bar  "),
+            Some("Foo_1234567890abc!Bar")
+        );
+        assert_eq!(apps_folder_app_id("shell:AppsFolder\\"), None);
+        assert_eq!(apps_folder_app_id("C:\\Windows\\System32\\notepad.exe"), None);
+        assert_eq!(apps_folder_app_id("shell:AppsFolder"), None);
     }
 
     #[test]
