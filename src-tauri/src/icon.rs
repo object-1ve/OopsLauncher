@@ -10,7 +10,10 @@ mod win_icon {
 
     use base64::Engine as _;
     use base64::engine::general_purpose;
-    use image::{imageops::flip_vertical, ImageBuffer, ImageFormat, Rgba};
+    use image::{
+        imageops::{flip_vertical, resize, FilterType},
+        ImageBuffer, ImageFormat, Rgba,
+    };
     use parking_lot::Mutex;
     use windows::{
         core::{HSTRING, PCWSTR},
@@ -38,6 +41,12 @@ mod win_icon {
 
     /// 缓存键数量上限：一个键 = 一种尺寸 + 一个目录/扩展名/路径。
     const ICON_CACHE_LIMIT: usize = 512;
+
+    /// 计算图标可见内容边界时的 alpha 阈值，忽略半透明阴影和外框。
+    const CONTENT_ALPHA_THRESHOLD: u8 = 128;
+
+    /// 裁切内容边界时向外保留的像素数，避免裁掉抗锯齿边缘。
+    const CONTENT_PADDING: u32 = 1;
 
     struct IconCache {
         entries: HashMap<String, String>,
@@ -138,18 +147,13 @@ mod win_icon {
                 .map_err(|e| format!("Failed to create shell item: {}", e))?
         };
 
-        let mut image_buffer = get_image_buffer(&shell_item_image_factory, size as i32)?;
+        let image_buffer = get_image_buffer(&shell_item_image_factory, size as i32)?;
 
-        // 参考 DawnLauncher 的逻辑：检查透明度比例
-        // 如果透明区域太大，说明可能是小图标拉伸的，改用 48x48
-        if size >= DEFAULT_ICON_SIZE && is_mostly_transparent(&image_buffer) {
-            if let Ok(small_buffer) = get_image_buffer(&shell_item_image_factory, 48) {
-                image_buffer = small_buffer;
-            }
-        }
+        // 统一裁掉透明留白并缩放到目标边长，避免小尺寸原生图标在大画布里显示偏小
+        let normalized = normalize_icon(image_buffer, size);
 
         // 转换为 base64
-        Ok(image_buffer_to_base64(image_buffer))
+        Ok(image_buffer_to_base64(normalized))
     }
 
     fn get_image_buffer(
@@ -198,18 +202,109 @@ mod win_icon {
         }
     }
 
-    fn is_mostly_transparent(buffer: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> bool {
-        let mut transparent_pixels = 0;
-        let total_pixels = buffer.width() * buffer.height();
+    /// 将图标裁到可见内容并等比缩放到目标边长，居中放到透明正方形画布上。
+    ///
+    /// Shell 在请求尺寸大于图标原生尺寸时不会放大图标，而是把原生小图标居中放进大画布
+    /// （例如只有 48px 资源的程序在 128px 画布里只占 48px），直接显示会导致各程序图标大小不一。
+    pub(super) fn normalize_icon(
+        buffer: ImageBuffer<Rgba<u8>, Vec<u8>>,
+        size: u32,
+    ) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+        let Some((x0, y0, x1, y1)) = content_bounds(&buffer) else {
+            return buffer;
+        };
 
-        for pixel in buffer.pixels() {
-            if pixel[3] == 0 {
-                transparent_pixels += 1;
+        let x0 = x0.saturating_sub(CONTENT_PADDING);
+        let y0 = y0.saturating_sub(CONTENT_PADDING);
+        let x1 = (x1 + CONTENT_PADDING).min(buffer.width() - 1);
+        let y1 = (y1 + CONTENT_PADDING).min(buffer.height() - 1);
+        let crop_w = x1 - x0 + 1;
+        let crop_h = y1 - y0 + 1;
+        let target = size.max(1);
+
+        // 已经铺满目标画布时无需重采样，保持原始像素
+        if x0 == 0
+            && y0 == 0
+            && buffer.width() == target
+            && buffer.height() == target
+            && crop_w == target
+            && crop_h == target
+        {
+            return buffer;
+        }
+
+        let scale = target as f32 / crop_w.max(crop_h) as f32;
+        let new_w = ((crop_w as f32 * scale).round() as u32).clamp(1, target);
+        let new_h = ((crop_h as f32 * scale).round() as u32).clamp(1, target);
+
+        let cropped = image::imageops::crop_imm(&buffer, x0, y0, crop_w, crop_h).to_image();
+        let resized = resize_premultiplied(&cropped, new_w, new_h);
+
+        let mut canvas = ImageBuffer::from_pixel(target, target, Rgba([0, 0, 0, 0]));
+        image::imageops::replace(
+            &mut canvas,
+            &resized,
+            ((target - new_w) / 2) as i64,
+            ((target - new_h) / 2) as i64,
+        );
+        canvas
+    }
+
+    /// 可见内容（alpha 达到阈值）的外接矩形；整张图都近乎透明时退化为任意非透明像素。
+    fn content_bounds(buffer: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> Option<(u32, u32, u32, u32)> {
+        bounds_with_alpha(buffer, CONTENT_ALPHA_THRESHOLD)
+            .or_else(|| bounds_with_alpha(buffer, 1))
+    }
+
+    fn bounds_with_alpha(
+        buffer: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+        min_alpha: u8,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0;
+        let mut max_y = 0;
+        let mut found = false;
+
+        for (x, y, pixel) in buffer.enumerate_pixels() {
+            if pixel[3] >= min_alpha {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
             }
         }
 
-        let transparency_ratio = (transparent_pixels as f64) / (total_pixels as f64);
-        transparency_ratio >= 0.85 // 提高一点阈值，DawnLauncher 是 0.7
+        found.then_some((min_x, min_y, max_x, max_y))
+    }
+
+    /// 先预乘 alpha 再缩放，避免透明像素的黑色 RGB 在插值时污染边缘。
+    fn resize_premultiplied(
+        buffer: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+        width: u32,
+        height: u32,
+    ) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+        let mut premultiplied = buffer.clone();
+        for pixel in premultiplied.pixels_mut() {
+            let alpha = pixel[3] as u32;
+            for channel in &mut pixel.0[..3] {
+                *channel = ((*channel as u32 * alpha + 127) / 255) as u8;
+            }
+        }
+
+        let mut resized = resize(&premultiplied, width, height, FilterType::Triangle);
+        for pixel in resized.pixels_mut() {
+            let alpha = pixel[3] as u32;
+            if alpha == 0 {
+                pixel.0[..3].fill(0);
+            } else if alpha < 255 {
+                for channel in &mut pixel.0[..3] {
+                    *channel = (((*channel as u32 * 255) + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+        resized
     }
 
     fn image_buffer_to_base64(buffer: ImageBuffer<Rgba<u8>, Vec<u8>>) -> String {
@@ -257,7 +352,8 @@ pub fn get_file_icon(_path: &Path, _size: u32) -> Result<String, String> {
 mod tests {
     #[cfg(target_os = "windows")]
     mod windows_tests {
-        use super::super::win_icon::cache_key;
+        use super::super::win_icon::{cache_key, normalize_icon};
+        use image::{ImageBuffer, Rgba};
         use std::path::Path;
 
         #[test]
@@ -283,6 +379,61 @@ mod tests {
                 cache_key(Path::new("C:\\Windows"), 32),
                 cache_key(Path::new("C:\\Windows\\hosts"), 32)
             );
+        }
+
+        #[test]
+        fn test_normalize_icon_scales_padded_icon_to_fill_canvas() {
+            // 模拟 Shell 把原生 16x16 小图标居中放进 64x64 透明画布
+            let mut canvas = ImageBuffer::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+            for y in 24..40 {
+                for x in 24..40 {
+                    canvas.put_pixel(x, y, Rgba([255, 128, 0, 255]));
+                }
+            }
+
+            let normalized = normalize_icon(canvas, 32);
+            assert_eq!((normalized.width(), normalized.height()), (32, 32));
+
+            let xs = normalized
+                .enumerate_pixels()
+                .filter(|(_, _, p)| p[3] >= 128)
+                .map(|(x, _, _)| x);
+            let ys = normalized
+                .enumerate_pixels()
+                .filter(|(_, _, p)| p[3] >= 128)
+                .map(|(_, y, _)| y);
+            let w = xs.clone().max().unwrap() - xs.min().unwrap() + 1;
+            let h = ys.clone().max().unwrap() - ys.min().unwrap() + 1;
+            assert!(w >= 28 && h >= 28, "小图标应放大到铺满画布: {w}x{h}");
+        }
+
+        #[test]
+        fn test_normalize_icon_preserves_aspect_ratio_and_full_bleed() {
+            // 32x16 的宽图标按比例缩放并垂直居中，不应被拉伸成正方形
+            let mut wide = ImageBuffer::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+            for y in 24..40 {
+                for x in 16..48 {
+                    wide.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+                }
+            }
+            let normalized = normalize_icon(wide, 32);
+            let xs = normalized
+                .enumerate_pixels()
+                .filter(|(_, _, p)| p[3] >= 128)
+                .map(|(x, _, _)| x);
+            let ys = normalized
+                .enumerate_pixels()
+                .filter(|(_, _, p)| p[3] >= 128)
+                .map(|(_, y, _)| y);
+            let w = xs.clone().max().unwrap() - xs.min().unwrap() + 1;
+            let h = ys.clone().max().unwrap() - ys.min().unwrap() + 1;
+            assert!((28..=32).contains(&w), "宽图标宽度应接近画布宽度: {w}");
+            assert!((13..=18).contains(&h), "宽图标高度应保持约 16px: {h}");
+            assert!((w as f32 / h as f32 - 2.0).abs() < 0.3, "宽高比应保持约 2:1: {w}x{h}");
+
+            // 已经铺满目标画布的图标保持原始像素，不做多余重采样
+            let full = ImageBuffer::from_pixel(32, 32, Rgba([1, 2, 3, 255]));
+            assert_eq!(normalize_icon(full.clone(), 32), full);
         }
 
         #[test]
