@@ -4,7 +4,7 @@ use std::path::Path;
 mod win_icon {
     use std::collections::{HashMap, VecDeque};
     use std::io::Cursor;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::LazyLock;
 
     use base64::Engine as _;
@@ -15,11 +15,14 @@ mod win_icon {
     };
     use parking_lot::Mutex;
     use windows::{
-        core::{ComInterface, HSTRING, PCWSTR},
+        core::{ComInterface, GUID, HSTRING, PCWSTR},
         Win32::Foundation::SIZE,
         Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP},
+        Win32::System::Com::CoTaskMemFree,
+        Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
         Win32::UI::Shell::{
-            IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+            IShellItem, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
+            SHLoadIndirectString, SIIGBF_ICONONLY,
         },
     };
 
@@ -47,6 +50,25 @@ mod win_icon {
 
     /// 裁切内容边界时向外保留的像素数，避免裁掉抗锯齿边缘。
     const CONTENT_PADDING: u32 = 1;
+
+    /// AppsFolder 打包应用项上的属性键：包全名与安装目录。
+    const PKEY_PACKAGE_FULL_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 21,
+    };
+    const PKEY_PACKAGE_INSTALL_PATH: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 15,
+    };
+    const PKEY_PACKAGE_FAMILY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 17,
+    };
+    /// System.Tile.SmallImageLocation：清单中 Square44x44Logo（应用列表图标）的相对路径。
+    const PKEY_TILE_SMALL_LOGO_PATH: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x86d40b4d_9069_443c_819a_2a54090dccec),
+        pid: 2,
+    };
 
     struct IconCache {
         entries: HashMap<String, String>,
@@ -123,10 +145,27 @@ mod win_icon {
     fn extract_icon(path_str: &str, size: u32) -> Result<String, String> {
         ensure_com_ready();
 
+        let mut apps_folder_item: Option<IShellItem> = None;
+        if let Some(app_id) = apps_folder_app_id(path_str) {
+            let shell_item: IShellItem = create_apps_folder_item(app_id)
+                .map_err(|e| format!("Failed to create shell item: {}", e))?;
+            // 优先读取包内 AppList 图标：Windows 10 上 GetImage 对 UWP 返回带底色的磁贴图，
+            // 内部图形偏小，直接归一化后仍与普通程序图标视觉尺寸不一致
+            if let Ok(item2) = shell_item.cast::<IShellItem2>() {
+                if let Some(logo_path) = apps_folder_app_list_logo(&item2, size) {
+                    if let Ok(image) = image::open(&logo_path) {
+                        let image = image.to_rgba8();
+                        if content_bounds(&image).is_some() {
+                            return Ok(image_buffer_to_base64(normalize_icon(image, size)));
+                        }
+                    }
+                }
+            }
+            apps_folder_item = Some(shell_item);
+        }
+
         let shell_item_image_factory: IShellItemImageFactory =
-            if let Some(app_id) = apps_folder_app_id(path_str) {
-                let shell_item: IShellItem = create_apps_folder_item(app_id)
-                    .map_err(|e| format!("Failed to create shell item: {}", e))?;
+            if let Some(shell_item) = apps_folder_item {
                 shell_item
                     .cast()
                     .map_err(|e| format!("Failed to get image factory: {}", e))?
@@ -148,6 +187,187 @@ mod win_icon {
 
         // 转换为 base64
         Ok(image_buffer_to_base64(normalized))
+    }
+
+    /// 读取 Shell 项上的字符串属性，并释放 Shell 分配的内存。
+    unsafe fn shell_item_string(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
+        let ptr = item.GetString(key).ok()?;
+        let value = ptr.to_string().ok().filter(|value| !value.is_empty());
+        CoTaskMemFree(Some(ptr.0 as *const _));
+        value
+    }
+
+    /// 从候选文件名中挑选与 `stem` 匹配的 targetsize 资源：优先不小于目标尺寸的最小版本，
+    /// 否则取最大版本；忽略高对比度等带额外限定符的变体，同尺寸时优先无后缀文件。
+    pub(super) fn pick_targetsize_asset<'a>(
+        names: impl Iterator<Item = &'a str>,
+        stem: &str,
+        size: u32,
+    ) -> Option<String> {
+        let prefix = format!("{}.targetsize-", stem.to_lowercase());
+        let mut best: Option<(u32, bool, String)> = None;
+
+        for name in names {
+            let lower = name.to_lowercase();
+            let Some(rest) = lower
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".png"))
+            else {
+                continue;
+            };
+            let (num, qualifier) = match rest.split_once('_') {
+                Some((num, qualifier)) => (num, Some(qualifier)),
+                None => (rest, None),
+            };
+            if qualifier.is_some_and(|q| q.contains("contrast")) {
+                continue;
+            }
+            let Ok(asset_size) = num.parse::<u32>() else {
+                continue;
+            };
+            let plain = qualifier.is_none();
+            let better = match &best {
+                None => true,
+                Some((best_size, best_plain, _)) => {
+                    let fits = asset_size >= size;
+                    let best_fits = *best_size >= size;
+                    match (fits, best_fits) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        (true, true) => {
+                            asset_size < *best_size
+                                || (asset_size == *best_size && plain && !*best_plain)
+                        }
+                        (false, false) => {
+                            asset_size > *best_size
+                                || (asset_size == *best_size && plain && !*best_plain)
+                        }
+                    }
+                }
+            };
+            if better {
+                best = Some((asset_size, plain, name.to_string()));
+            }
+        }
+
+        best.map(|(_, _, name)| name)
+    }
+
+    /// 在目录及其子目录中查找匹配的 targetsize 资源，最多下探 `max_depth` 层。
+    fn find_targetsize_in_subdirs(
+        dir: &Path,
+        stem: &str,
+        size: u32,
+        max_depth: u32,
+    ) -> Option<PathBuf> {
+        let mut names = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if entry.path().is_dir() {
+                if max_depth > 0 {
+                    subdirs.push(entry.path());
+                }
+            } else {
+                names.push(name);
+            }
+        }
+        if let Some(name) = pick_targetsize_asset(names.iter().map(String::as_str), stem, size) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        for subdir in subdirs {
+            if let Some(found) = find_targetsize_in_subdirs(&subdir, stem, size, max_depth - 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// 读取打包应用清单中的 AppList 图标（Square44x44Logo），优先使用包内最高清的
+    /// targetsize 资源；找不到时返回 None，回退到 Shell GetImage。
+    fn apps_folder_app_list_logo(item: &IShellItem2, size: u32) -> Option<PathBuf> {
+        unsafe {
+            let package_full_name = shell_item_string(item, &PKEY_PACKAGE_FULL_NAME)?;
+            let package_family_name =
+                shell_item_string(item, &PKEY_PACKAGE_FAMILY_NAME).unwrap_or_default();
+            let install_path = shell_item_string(item, &PKEY_PACKAGE_INSTALL_PATH)?;
+            let small_logo = shell_item_string(item, &PKEY_TILE_SMALL_LOGO_PATH)?;
+
+            let install_dir = Path::new(&install_path);
+            let normalized_logo = small_logo.replace('/', "\\");
+            let logo_relative = Path::new(&normalized_logo);
+            let stem = logo_relative.file_stem()?.to_str()?;
+            let logo_uri = small_logo.replace('\\', "/");
+            let mut candidate_dirs = Vec::new();
+            let mut resolved_logo: Option<PathBuf> = None;
+
+            // MRT 解析到实际资源文件（如 Store 的 contrast-standard\theme-light 子目录）。
+            // 不同 Windows 版本接受的 ms-resource 写法不同，依次尝试。
+            let mut indirects = vec![format!(
+                "@{{{package_full_name}?ms-resource:///Files/{logo_uri}}}"
+            )];
+            if !package_family_name.is_empty() {
+                indirects.push(format!(
+                    "@{{{package_full_name}?ms-resource://{package_family_name}/Files/{logo_uri}}}"
+                ));
+            }
+            let mut buffer = vec![0u16; 32768];
+            for indirect in indirects {
+                let h_indirect = HSTRING::from(indirect.as_str());
+                if SHLoadIndirectString(PCWSTR(h_indirect.as_ptr()), &mut buffer, None).is_err() {
+                    continue;
+                }
+                let resolved = String::from_utf16_lossy(&buffer);
+                let resolved = resolved.trim_end_matches('\0');
+                if resolved.is_empty() {
+                    continue;
+                }
+                let resolved_path = PathBuf::from(resolved);
+                if let Some(dir) = resolved_path.parent() {
+                    candidate_dirs.push(dir.to_path_buf());
+                }
+                if resolved_path.is_file() {
+                    resolved_logo = Some(resolved_path);
+                    break;
+                }
+            }
+
+            let logo_dir =
+                install_dir.join(logo_relative.parent().unwrap_or_else(|| Path::new("")));
+            candidate_dirs.push(logo_dir.clone());
+
+            for dir in &candidate_dirs {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                let names: Vec<String> = entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .collect();
+                if let Some(name) =
+                    pick_targetsize_asset(names.iter().map(String::as_str), stem, size)
+                {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            // 资源可能按主题放在相对目录的子目录里（如 AppTiles\contrast-standard\theme-light）
+            if let Some(found) = find_targetsize_in_subdirs(&logo_dir, stem, size, 2) {
+                return Some(found);
+            }
+
+            if resolved_logo.is_some() {
+                return resolved_logo;
+            }
+            let direct = install_dir.join(logo_relative);
+            direct.is_file().then_some(direct)
+        }
     }
 
     fn get_image_buffer(
@@ -192,7 +412,8 @@ mod win_icon {
             }
 
             DeleteObject(h_bitmap);
-            Ok(buffer)
+            // Windows GDI 位图通常是倒置的，翻转为正向后再统一裁剪、缩放和编码
+            Ok(flip_vertical(&buffer))
         }
     }
 
@@ -303,9 +524,7 @@ mod win_icon {
 
     fn image_buffer_to_base64(buffer: ImageBuffer<Rgba<u8>, Vec<u8>>) -> String {
         let mut cursor = Cursor::new(Vec::new());
-        // Windows GDI 位图通常是倒置的，所以需要翻转
-        let flipped_buffer = flip_vertical(&buffer);
-        flipped_buffer.write_to(&mut cursor, ImageFormat::Png).unwrap();
+        buffer.write_to(&mut cursor, ImageFormat::Png).unwrap();
         let encoded = general_purpose::STANDARD.encode(cursor.into_inner());
         format!("data:image/png;base64,{}", encoded)
     }
@@ -346,7 +565,7 @@ pub fn get_file_icon(_path: &Path, _size: u32) -> Result<String, String> {
 mod tests {
     #[cfg(target_os = "windows")]
     mod windows_tests {
-        use super::super::win_icon::{cache_key, normalize_icon};
+        use super::super::win_icon::{cache_key, normalize_icon, pick_targetsize_asset};
         use image::{ImageBuffer, Rgba};
         use std::path::Path;
 
@@ -450,6 +669,59 @@ mod tests {
             // 已经铺满目标画布的图标保持原始像素，不做多余重采样
             let full = ImageBuffer::from_pixel(32, 32, Rgba([1, 2, 3, 255]));
             assert_eq!(normalize_icon(full.clone(), 32), full);
+        }
+
+        #[test]
+        fn test_pick_targetsize_asset_prefers_matching_high_res_logo() {
+            let names = [
+                "CalculatorAppList.scale-150.png",
+                "CalculatorAppList.targetsize-48.png",
+                "CalculatorAppList.targetsize-256.png",
+                "CalculatorAppList.targetsize-256_contrast-black.png",
+                "CalculatorAppList.targetsize-256_altform-unplated.png",
+                "OtherAppList.targetsize-256.png",
+            ];
+            assert_eq!(
+                pick_targetsize_asset(names.into_iter(), "CalculatorAppList", 128).as_deref(),
+                Some("CalculatorAppList.targetsize-256.png"),
+                "128px 应选不小于目标尺寸的最小 targetsize，并跳过高对比度变体"
+            );
+            assert_eq!(
+                pick_targetsize_asset(names.into_iter(), "CalculatorAppList", 32).as_deref(),
+                Some("CalculatorAppList.targetsize-48.png"),
+                "小于所有 targetsize 时选不小于目标的最小版本"
+            );
+            assert_eq!(
+                pick_targetsize_asset(names.into_iter(), "CalculatorAppList", 512).as_deref(),
+                Some("CalculatorAppList.targetsize-256.png"),
+                "超过最大 targetsize 时退回最大版本"
+            );
+            assert_eq!(
+                pick_targetsize_asset(
+                    ["CalculatorAppList.scale-150.png"].into_iter(),
+                    "CalculatorAppList",
+                    128
+                ),
+                None,
+                "没有 targetsize 资源时返回 None 以回退到解析出的缩放资源"
+            );
+
+            let with_altform = [
+                "StoreAppList.targetsize-256_altform-unplated.png",
+                "StoreAppList.targetsize-256.png",
+            ];
+            assert_eq!(
+                pick_targetsize_asset(with_altform.into_iter(), "StoreAppList", 128).as_deref(),
+                Some("StoreAppList.targetsize-256.png"),
+                "同尺寸时优先无额外限定符的文件"
+            );
+
+            let upper = ["APP.targetsize-96.PNG"];
+            assert_eq!(
+                pick_targetsize_asset(upper.into_iter(), "app", 128).as_deref(),
+                Some("APP.targetsize-96.PNG"),
+                "资源名匹配应忽略大小写"
+            );
         }
 
         #[test]
